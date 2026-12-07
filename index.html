@@ -235,8 +235,8 @@ if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
 }
 
 const MODELS={
-  pro:{script:'vendor/esrgan-gans-x4.js',glob:'ESRGANLegacyGANS',path:'models/gans-x4/model.json',scale:4,sharpen:0,hint:'Best quality. About 30 seconds to 2 minutes per photo on a computer, longer on phones.'},
-  fast:{script:'vendor/esrgan-medium-x2.js',glob:'ESRGANMedium2x',path:'models/medium-x2/model.json',scale:2,sharpen:.45,hint:'Good quality in about 10 to 30 seconds per photo.'}
+  pro:{script:'vendor/esrgan-gans-x4.js',glob:'ESRGANLegacyGANS',path:'models/gans-x4/model.json',scale:4,sharpen:0,budget:35000,tile:192,hint:'Best quality. Up to about 1 minute per photo.'},
+  fast:{script:'vendor/esrgan-medium-x2.js',glob:'ESRGANMedium2x',path:'models/medium-x2/model.json',scale:2,sharpen:.45,budget:18000,tile:320,hint:'Quicker. Usually under 30 seconds per photo.'}
 };
 let mode=store.get('pe-mode2')==='fast'?'fast':'pro';
 function setMode(m){mode=m;store.set('pe-mode2',m);$('mPro').setAttribute('aria-pressed',m==='pro');$('mFast').setAttribute('aria-pressed',m==='fast');$('modehint').textContent=MODELS[m].hint}
@@ -277,9 +277,18 @@ function getAI(m){
   base.catch(()=>{base=null;delete ups[m]});ups[m].catch(()=>{delete ups[m]});
   return ups[m];
 }
-async function aiUpscale(up,scale,src,signal,onP){
-  const W=src.width,H=src.height,T=scale===4?176:240,O=10;
-  const out=document.createElement('canvas');out.width=W*2;out.height=H*2;
+const speed={};
+async function measure(up,m,img){
+  if(speed[m])return speed[m];
+  const c=document.createElement('canvas');c.width=c.height=24;c.getContext('2d').drawImage(img,0,0,24,24);
+  let t=await up.upscale(c,{output:'tensor'});await t.data();t.dispose();
+  const S=112;c.width=c.height=S;c.getContext('2d').drawImage(img,0,0,S,S);
+  const t0=performance.now();t=await up.upscale(c,{output:'tensor'});await t.data();t.dispose();
+  return speed[m]=(performance.now()-t0)/(S*S)*1.2;
+}
+async function aiUpscale(up,scale,T,src,signal,onP){
+  const W=src.width,H=src.height,O=10;
+  const out=document.createElement('canvas');out.width=W*scale;out.height=H*scale;
   const ox=out.getContext('2d');ox.imageSmoothingEnabled=true;ox.imageSmoothingQuality='high';
   const tiles=[];for(let y=0;y<H;y+=T)for(let x=0;x<W;x+=T)tiles.push([x,y]);
   const tc=document.createElement('canvas'),tmp=document.createElement('canvas');
@@ -291,7 +300,7 @@ async function aiUpscale(up,scale,src,signal,onP){
     const t=await up.upscale(tc,{output:'tensor',signal});
     const it=tf.tidy(()=>t.clipByValue(0,255).toInt());t.dispose();
     tmp.width=it.shape[1];tmp.height=it.shape[0];await tf.browser.toPixels(it,tmp);it.dispose();
-    ox.drawImage(tmp,(x-sx)*scale,(y-sy)*scale,cw*scale,ch*scale,x*2,y*2,cw*2,ch*2);
+    ox.drawImage(tmp,(x-sx)*scale,(y-sy)*scale,cw*scale,ch*scale,x*scale,y*scale,cw*scale,ch*scale);
     onP((i+1)/tiles.length);await frame();
   }
   return out;
@@ -342,21 +351,28 @@ async function processOne(f,i,total,signal){
   setProg(P(.02),'Opening photo…');
   const [img,src]=await loadImg(f);$('thumbnow').src=src;
   const w=img.naturalWidth,h=img.naturalHeight,m=MODELS[mode];
-  const s=Math.min(1,Math.sqrt(2.4e6/(w*h))),iw=Math.round(w*s),ih=Math.round(h*s);
-  let out=null,used='';
+  const so=Math.min(2,Math.sqrt(9.6e6/(w*h))),OW=Math.round(w*so),OH=Math.round(h*so);
+  let out=null,used='',k=1;
   try{
-    setProg(P(.04),ups[mode]?'Getting AI ready…':'Loading AI (first time takes a moment)…');
+    setProg(P(.03),ups[mode]?'Getting AI ready…':'Loading AI (first time takes a moment)…');
     const up=await getAI(mode);
-    setProg(P(.06),'AI is enhancing your photo…');
-    out=await aiUpscale(up,m.scale,toCanvas(img,iw,ih),signal,r=>setProg(P(.06+.84*r)));
+    setProg(P(.05),'Checking device speed…');
+    const rate=await measure(up,mode,img);
+    const ideal=(OW/m.scale)*(OH/m.scale);
+    k=Math.min(1,Math.sqrt(m.budget/rate/ideal));
+    if(k<.3)throw new Error('slow');
+    const iw=Math.max(16,Math.round(OW/m.scale*k)),ih=Math.max(16,Math.round(OH/m.scale*k));
+    setProg(P(.07),'AI is enhancing your photo…');
+    const ai=await aiUpscale(up,m.scale,m.tile,toCanvas(img,iw,ih),signal,r=>setProg(P(.07+.83*r)));
+    out=ai.width===OW&&ai.height===OH?ai:toCanvas(ai,OW,OH);
     used=mode==='pro'?'AI Pro':'AI Fast';
   }catch(e){
     if(signal.aborted)throw e;
-    toast(e&&e.message==='nogpu'?"This device can't run the AI, so a simpler enhance was used.":'The AI had a problem, so a simpler enhance was used.');
-    out=toCanvas(img,iw*2,ih*2);used='Basic';
+    toast(e&&e.message==='nogpu'?"This device can't run the AI, so a simpler enhance was used.":e&&e.message==='slow'?'This device is too slow for AI, so a simpler enhance was used.':'The AI had a problem, so a simpler enhance was used.');
+    out=toCanvas(img,OW,OH);used='Basic';
   }
   setProg(P(.92),'Finishing colors and sharpness…');await frame();
-  finish(out,used==='Basic'?.9:m.sharpen);
+  finish(out,used==='Basic'?.9:m.sharpen+(k<1?.5*(1-k):0));
   setProg(P(.96),'Saving as PNG…');await frame();
   const blob=await new Promise(ok=>out.toBlob(ok,'image/png'));
   const name=((f.name||'photo').replace(/\.[^.]*$/,'').replace(/[^\w-]+/g,'-').slice(0,60)||'photo')+'-enhanced.png';
