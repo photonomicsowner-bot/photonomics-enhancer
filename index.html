@@ -321,7 +321,7 @@ async function processOne(f,i,total,signal){
       const up=await getAI();
       const s=Math.min(1,Math.sqrt(2.4e6/(w*h)));
       const inC=toCanvas(img,Math.round(w*s),Math.round(h*s));
-      setProg(P(.1),'AI lagi gedein foto…');
+      setProg(P(.1),'AI lagi enhance foto…');
       const t=await up.upscale(inC,{patchSize:128,padding:6,output:'tensor',signal,awaitNextFrame:true,progress:r=>setProg(P(.1+.78*r))});
       const it=tf.tidy(()=>t.clipByValue(0,255).toInt());t.dispose();
       out=document.createElement('canvas');out.width=it.shape[1];out.height=it.shape[0];
@@ -333,7 +333,7 @@ async function processOne(f,i,total,signal){
   }
   if(!out){
     const s=Math.max(1,Math.min(2,Math.sqrt(16e6/(w*h))));
-    setProg(P(.3),'Lagi gedein foto…');await sleep(30);
+    setProg(P(.3),'Lagi enhance foto…');await sleep(30);
     out=toCanvas(img,Math.round(w*s),Math.round(h*s));
   }
   if(signal.aborted)throw new DOMException('batal','AbortError');
