@@ -203,7 +203,7 @@ dialog p,dialog li{color:var(--soft);font-size:15px}
     <div><h3>Batch mode</h3><p>Pick several photos, wait, then download them all as PNG.</p></div>
   </section>
 </main>
-<footer>Photonomics Enhancer · Free. Photos are processed right on this device.</footer>
+<footer>Photonomics Enhancer v6 · Free. Photos are processed right on this device.</footer>
 
 <div class="toast" id="toast" role="status"></div>
 
@@ -235,8 +235,8 @@ if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
 }
 
 const MODELS={
-  pro:{script:'vendor/esrgan-gans-x4.js',glob:'ESRGANLegacyGANS',path:'models/gans-x4/model.json',scale:4,sharpen:0,budget:35000,tile:192,hint:'Best quality. Up to about 1 minute per photo.'},
-  fast:{script:'vendor/esrgan-medium-x2.js',glob:'ESRGANMedium2x',path:'models/medium-x2/model.json',scale:2,sharpen:.45,budget:18000,tile:320,hint:'Quicker. Usually under 30 seconds per photo.'}
+  pro:{script:'vendor/esrgan-gans-x4.js',glob:'ESRGANLegacyGANS',path:'models/gans-x4/model.json',scale:4,sharpen:0,budget:25000,tile:192,hint:'Best quality. Up to about 1 minute per photo.'},
+  fast:{script:'vendor/esrgan-medium-x2.js',glob:'ESRGANMedium2x',path:'models/medium-x2/model.json',scale:2,sharpen:.45,budget:12000,tile:320,hint:'Quicker. Usually under 30 seconds per photo.'}
 };
 let mode=store.get('pe-mode2')==='fast'?'fast':'pro';
 function setMode(m){mode=m;store.set('pe-mode2',m);$('mPro').setAttribute('aria-pressed',m==='pro');$('mFast').setAttribute('aria-pressed',m==='fast');$('modehint').textContent=MODELS[m].hint}
@@ -267,6 +267,9 @@ function loadScript(src){return new Promise((ok,no)=>{const s=document.createEle
 function getAI(m){
   if(!base)base=(async()=>{
     await loadScript('vendor/tf.min.js');await loadScript('vendor/upscaler.min.js');
+    try{const gl=document.createElement('canvas').getContext('webgl'),ext=gl&&gl.getExtension('WEBGL_debug_renderer_info');
+      const r=ext?String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)):'';if(!gl||/swiftshader|llvmpipe|software|basic render/i.test(r))throw new Error('nogpu')}
+    catch(e){throw new Error('nogpu')}
     try{await tf.setBackend('webgl')}catch(_){}
     await tf.ready();if(tf.getBackend()!=='webgl')throw new Error('nogpu');
   })();
@@ -277,31 +280,38 @@ function getAI(m){
   base.catch(()=>{base=null;delete ups[m]});ups[m].catch(()=>{delete ups[m]});
   return ups[m];
 }
-const speed={};
-async function measure(up,m,img){
-  if(speed[m])return speed[m];
-  const c=document.createElement('canvas');c.width=c.height=24;c.getContext('2d').drawImage(img,0,0,24,24);
-  let t=await up.upscale(c,{output:'tensor'});await t.data();t.dispose();
-  const S=112;c.width=c.height=S;c.getContext('2d').drawImage(img,0,0,S,S);
-  const t0=performance.now();t=await up.upscale(c,{output:'tensor'});await t.data();t.dispose();
-  return speed[m]=(performance.now()-t0)/(S*S)*1.2;
+const O=12,speed={};
+function tilePlan(W,H,T){
+  const TW=Math.min(T+2*O,W),TH=Math.min(T+2*O,H);
+  const stX=TW>=W?W:TW-2*O,stY=TH>=H?H:TH-2*O;
+  const xs=[],ys=[];for(let x=0;x<W;x+=stX)xs.push(x);for(let y=0;y<H;y+=stY)ys.push(y);
+  return {TW,TH,stX,stY,xs,ys,n:xs.length*ys.length};
 }
-async function aiUpscale(up,scale,T,src,signal,onP){
-  const W=src.width,H=src.height,O=10;
+async function tileMs(up,m,TW,TH,img){
+  const key=m+TW+'x'+TH;if(speed[key])return speed[key];
+  const c=document.createElement('canvas');c.width=TW;c.height=TH;c.getContext('2d').drawImage(img,0,0,TW,TH);
+  let t=await up.upscale(c,{output:'tensor'});await t.data();t.dispose();
+  const t0=performance.now();t=await up.upscale(c,{output:'tensor'});await t.data();t.dispose();
+  return speed[key]=(performance.now()-t0)*1.15;
+}
+async function aiUpscale(up,scale,T,src,signal,onP,deadline){
+  const W=src.width,H=src.height,pl=tilePlan(W,H,T);
   const out=document.createElement('canvas');out.width=W*scale;out.height=H*scale;
-  const ox=out.getContext('2d');ox.imageSmoothingEnabled=true;ox.imageSmoothingQuality='high';
-  const tiles=[];for(let y=0;y<H;y+=T)for(let x=0;x<W;x+=T)tiles.push([x,y]);
-  const tc=document.createElement('canvas'),tmp=document.createElement('canvas');
-  for(let i=0;i<tiles.length;i++){
+  const ox=out.getContext('2d');
+  const tc=document.createElement('canvas'),tmp=document.createElement('canvas');tc.width=pl.TW;tc.height=pl.TH;
+  const tcx=tc.getContext('2d');const t0=performance.now();let i=0;
+  for(const y of pl.ys)for(const x of pl.xs){
     if(signal.aborted)throw new DOMException('cancel','AbortError');
-    const [x,y]=tiles[i],cw=Math.min(T,W-x),ch=Math.min(T,H-y);
-    const sx=Math.max(0,x-O),sy=Math.max(0,y-O),ex=Math.min(W,x+cw+O),ey=Math.min(H,y+ch+O);
-    tc.width=ex-sx;tc.height=ey-sy;tc.getContext('2d').drawImage(src,sx,sy,tc.width,tc.height,0,0,tc.width,tc.height);
+    const cw=Math.min(pl.stX,W-x),ch=Math.min(pl.stY,H-y);
+    const sx=Math.max(0,Math.min(x-O,W-pl.TW)),sy=Math.max(0,Math.min(y-O,H-pl.TH));
+    tcx.drawImage(src,sx,sy,pl.TW,pl.TH,0,0,pl.TW,pl.TH);
     const t=await up.upscale(tc,{output:'tensor',signal});
     const it=tf.tidy(()=>t.clipByValue(0,255).toInt());t.dispose();
     tmp.width=it.shape[1];tmp.height=it.shape[0];await tf.browser.toPixels(it,tmp);it.dispose();
     ox.drawImage(tmp,(x-sx)*scale,(y-sy)*scale,cw*scale,ch*scale,x*scale,y*scale,cw*scale,ch*scale);
-    onP((i+1)/tiles.length);await frame();
+    i++;onP(i/pl.n);await frame();
+    const avg=(performance.now()-t0)/i;
+    if(i<pl.n&&performance.now()+avg*(pl.n-i)>deadline){const e=new Error('retry');e.avg=avg;throw e}
   }
   return out;
 }
@@ -357,13 +367,20 @@ async function processOne(f,i,total,signal){
     setProg(P(.03),ups[mode]?'Getting AI ready…':'Loading AI (first time takes a moment)…');
     const up=await getAI(mode);
     setProg(P(.05),'Checking device speed…');
-    const rate=await measure(up,mode,img);
-    const ideal=(OW/m.scale)*(OH/m.scale);
-    k=Math.min(1,Math.sqrt(m.budget/rate/ideal));
+    const start=performance.now(),end=start+m.budget;
+    const base=OW/m.scale,baseH=OH/m.scale;
+    const fit=(ms,left)=>{let kk=1;while(kk>=.3){const pl=tilePlan(Math.round(base*kk),Math.round(baseH*kk),m.tile);if(pl.n*ms<=left)break;kk*=.88}return kk};
+    const p0=tilePlan(Math.round(base),Math.round(baseH),m.tile);
+    k=fit(await Promise.race([tileMs(up,mode,p0.TW,p0.TH,img),sleep(10000).then(()=>{throw new Error('slow')})]),end-performance.now());
     if(k<.3)throw new Error('slow');
-    const iw=Math.max(16,Math.round(OW/m.scale*k)),ih=Math.max(16,Math.round(OH/m.scale*k));
-    setProg(P(.07),'AI is enhancing your photo…');
-    const ai=await aiUpscale(up,m.scale,m.tile,toCanvas(img,iw,ih),signal,r=>setProg(P(.07+.83*r)));
+    let ai=null;
+    for(let tries=0;!ai;tries++){
+      const iw=Math.max(16,Math.round(base*k)),ih=Math.max(16,Math.round(baseH*k));
+      setProg(P(.07),'AI is enhancing your photo…');
+      try{ai=await aiUpscale(up,m.scale,m.tile,toCanvas(img,iw,ih),signal,r=>setProg(P(.07+.83*r)),tries?end+8000:end)}
+      catch(e){if(e.message!=='retry'||tries)throw e.message==='retry'?new Error('slow'):e;
+        k=Math.min(k*.9,fit(e.avg,end-performance.now()));if(k<.3)throw new Error('slow')}
+    }
     out=ai.width===OW&&ai.height===OH?ai:toCanvas(ai,OW,OH);
     used=mode==='pro'?'AI Pro':'AI Fast';
   }catch(e){
